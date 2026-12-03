@@ -837,15 +837,18 @@ def import_bets_df(df):
 
 
 def update_bet_status(bet_id, status):
+    """Cambia el estado y recalcula la ganancia. Devuelve cuánto cambia la ganancia (para ajustar el banco)."""
     with _db() as con:
-        row = con.execute("SELECT Stake, Cuota FROM bets WHERE ID=?", (str(bet_id),)).fetchone()
+        row = con.execute("SELECT Stake, Cuota, Ganancia FROM bets WHERE ID=?", (str(bet_id),)).fetchone()
         if row is None:
-            return
+            return 0.0
         stake = float(row[0]) if row[0] is not None else 0.0
         odd = float(row[1]) if row[1] is not None else 1.0
+        old = float(row[2]) if row[2] is not None else 0.0
         profit = stake * (odd - 1) if status == "Ganada" else (-stake if status == "Perdida" else 0.0)
         con.execute("UPDATE bets SET Estado=?, Ganancia=? WHERE ID=?", (status, profit, str(bet_id)))
         con.commit()
+    return profit - old
 
 
 def update_bet_closing(bet_id, closing_odd):
@@ -855,9 +858,27 @@ def update_bet_closing(bet_id, closing_odd):
 
 
 def delete_bet(bet_id):
+    """Borra la apuesta. Devuelve cuánto cambia la ganancia acumulada (para ajustar el banco)."""
     with _db() as con:
+        row = con.execute("SELECT Ganancia FROM bets WHERE ID=?", (str(bet_id),)).fetchone()
         con.execute("DELETE FROM bets WHERE ID=?", (str(bet_id),))
         con.commit()
+    return -float(row[0]) if row and row[0] is not None else 0.0
+
+
+def auto_bank_on():
+    return get_setting("auto_bank", "1") == "1"
+
+
+def queue_bank_change(delta):
+    """Si el banco automático está activo, deja el ajuste pendiente: se aplica al inicio de la siguiente
+    ejecución, antes de dibujar el campo del banco (Streamlit no deja cambiarlo después)."""
+    if auto_bank_on() and abs(delta) > 1e-9:
+        st.session_state["bank_delta"] = st.session_state.get("bank_delta", 0.0) + float(delta)
+
+
+def bank_msg(delta):
+    return f" Banco {delta:+.2f} $." if auto_bank_on() and abs(delta) > 1e-9 else ""
 
 
 def get_setting(key, default):
@@ -1447,6 +1468,9 @@ with st.sidebar:
     st.divider()
     if "bank" not in ss:  # el banco se guarda en la BD para que no vuelva a 1000 al recargar la página
         ss.bank = float(get_setting("bank", 1000.0))
+    if ss.get("bank_delta"):  # ganancias/pérdidas de apuestas cerradas (banco automático)
+        ss.bank = max(0.0, float(ss.bank) + ss.pop("bank_delta"))
+        set_setting("bank", ss.bank)
     bank = st.number_input("💰 Tu banco ($)", min_value=0.0, step=50.0, key="bank",
                            on_change=lambda: set_setting("bank", ss.bank))
     if ss.api_usage.get("remaining") is not None:
@@ -1682,6 +1706,11 @@ with t2:
 with t3:
     st.markdown("### 📜 Historial de apuestas")
     db = load_bets()
+    ab = st.toggle("💰 Actualizar el banco automáticamente al cerrar apuestas", value=auto_bank_on(), key="auto_bank_tg",
+                   help="Al marcar una apuesta como Ganada/Perdida se suma o resta su ganancia al banco de la barra lateral. "
+                        "Si la vuelves a cambiar (o la borras) se corrige la diferencia. Push y Pendiente cuentan 0.")
+    if ab != auto_bank_on():
+        set_setting("auto_bank", "1" if ab else "0")
     if not pending_props.empty:
         st.markdown("#### ⏰ Pendientes con resultado")
         st.caption("Estos partidos ya se jugaron. El estado propuesto sale del marcador real (football-data.co.uk). "
@@ -1698,9 +1727,9 @@ with t3:
         )
         sel_ids = pending_props.loc[ped["✔"].to_numpy(bool), ["ID", "Estado"]]
         if st.button(f"✅ Aplicar resultados ({len(sel_ids)})", key="apply_results", disabled=sel_ids.empty):
-            for bid, est in sel_ids.itertuples(index=False):
-                update_bet_status(bid, est)
-            ss.flash = f"✅ {len(sel_ids)} apuesta(s) cerrada(s) con su resultado real."
+            delta = sum(update_bet_status(bid, est) for bid, est in sel_ids.itertuples(index=False))
+            queue_bank_change(delta)
+            ss.flash = f"✅ {len(sel_ids)} apuesta(s) cerrada(s) con su resultado real.{bank_msg(delta)}"
             ss.saver_nonce += 1
             st.rerun()
         st.divider()
@@ -1722,8 +1751,9 @@ with t3:
                 nuevo = st.selectbox("Estado:", estados, index=estados.index(fila["Estado"]) if fila["Estado"] in estados else 0,
                                      key=f"estado_{bet_id}")
                 if st.button("💾 Actualizar estado", key=f"upd_{bet_id}"):
-                    update_bet_status(bet_id, nuevo)
-                    ss.flash = f"Apuesta {bet_id} actualizada a {nuevo}"
+                    delta = update_bet_status(bet_id, nuevo)
+                    queue_bank_change(delta)
+                    ss.flash = f"Apuesta {bet_id} actualizada a {nuevo}.{bank_msg(delta)}"
                     st.rerun()
             with ce2:
                 cierre_def = float(fila["Cuota_Cierre"]) if pd.notna(fila["Cuota_Cierre"]) else float(fila["Cuota"])
@@ -1736,8 +1766,9 @@ with t3:
                 st.write("Zona de peligro")
                 confirm = st.checkbox("Confirmo eliminar", key=f"confirm_{bet_id}")
                 if st.button("🗑️ Eliminar apuesta", type="primary", key=f"del_bet_{bet_id}", disabled=not confirm):
-                    delete_bet(bet_id)
-                    ss.flash = f"Apuesta {bet_id} eliminada"
+                    delta = delete_bet(bet_id)
+                    queue_bank_change(delta)
+                    ss.flash = f"Apuesta {bet_id} eliminada.{bank_msg(delta)}"
                     st.rerun()
 
     st.divider()
