@@ -13,6 +13,7 @@
 #   * Resultados persistentes (session_state), fragmentos, caches, SQLite.
 # =============================================================================
 import io
+import json
 import os
 import re
 import sqlite3
@@ -760,7 +761,9 @@ def dc_walkforward_logloss(df, xi, reg, n_test=300, min_hist=150, block_days=14,
 # ======================================================
 # 8. BASE DE DATOS DE APUESTAS (SQLite) + migración desde el CSV anterior
 # ======================================================
-BET_COLS = ["ID", "Fecha", "Tipo", "Liga", "Partido", "Pick", "Cuota", "Stake", "Prob", "EV", "Estado", "Ganancia", "Cuota_Cierre"]
+BET_COLS = ["ID", "Fecha", "Tipo", "Liga", "Partido", "Pick", "Cuota", "Stake", "Prob", "EV", "Estado", "Ganancia", "Cuota_Cierre",
+            "Legs"]
+# Legs: JSON con las selecciones [{code, home, away, key, date}] para poder buscar el resultado real del partido.
 
 
 def _db():
@@ -769,7 +772,7 @@ def _db():
 
 def _normalize_bets_df(df):
     df = df.copy()
-    text_cols = ["ID", "Fecha", "Tipo", "Liga", "Partido", "Pick", "Estado"]
+    text_cols = ["ID", "Fecha", "Tipo", "Liga", "Partido", "Pick", "Estado", "Legs"]
     for c in BET_COLS:
         if c not in df.columns:
             df[c] = pd.Series([None] * len(df), index=df.index, dtype=object) if c in text_cols else np.nan
@@ -800,6 +803,9 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS bets (ID TEXT PRIMARY KEY, Fecha TEXT, Tipo TEXT, Liga TEXT, Partido TEXT, "
             "Pick TEXT, Cuota REAL, Stake REAL, Prob REAL, EV REAL, Estado TEXT, Ganancia REAL, Cuota_Cierre REAL)"
         )
+        cols = {r[1] for r in con.execute("PRAGMA table_info(bets)")}
+        if "Legs" not in cols:  # BD creada con una versión anterior
+            con.execute("ALTER TABLE bets ADD COLUMN Legs TEXT")
         con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         empty = con.execute("SELECT COUNT(*) FROM bets").fetchone()[0] == 0
         if empty and os.path.exists(LEGACY_CSV):
@@ -864,6 +870,84 @@ def set_setting(key, value):
     with _db() as con:
         con.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, str(value)))
         con.commit()
+
+
+# ---- Resultados reales de las apuestas pendientes ----
+LEAGUE_BY_NAME = {v: k for k, v in LEAGUES.items()}
+LEG_LABELS = {"Empate": "D", "Over 2.5 Goles": "O25", "BTTS (Ambos anotan)": "BTTS"}
+
+
+def parse_legs(bet):
+    """Selecciones de una apuesta. Las nuevas las traen en 'Legs'; para las simples antiguas se deducen
+    de Liga + Partido ('Local vs Visita') + Pick. Devuelve [] si no se puede saber."""
+    raw = bet.get("Legs")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            legs = json.loads(raw)
+            return [l for l in legs if l.get("code") in LEAGUES and l.get("home") and l.get("away") and l.get("key")]
+        except Exception:
+            return []
+    if bet.get("Tipo") != "Simple":
+        return []
+    code = LEAGUE_BY_NAME.get(str(bet.get("Liga")))
+    parts = str(bet.get("Partido", "")).split(" vs ")
+    if not code or len(parts) != 2:
+        return []
+    home, away = parts
+    pick = str(bet.get("Pick", ""))
+    key = {f"Gana {home}": "H", f"Gana {away}": "A"}.get(pick) or LEG_LABELS.get(pick)
+    return [{"code": code, "home": home, "away": away, "key": key, "date": None}] if key else []
+
+
+def leg_won(key, hg, ag):
+    return {"H": hg > ag, "D": hg == ag, "A": hg < ag, "O25": hg + ag > 2, "BTTS": hg > 0 and ag > 0}[key]
+
+
+def find_result(leg, since):
+    """Primer partido jugado home vs away desde la fecha del partido (o de la apuesta). (hg, ag) o None."""
+    df, _ = fetch_live_soccer_data(leg["code"], N_SEASONS)
+    if df.empty:
+        return None
+    m = df[(df["home"] == leg["home"]) & (df["away"] == leg["away"])]
+    if leg.get("date"):
+        d = pd.Timestamp(leg["date"]).normalize()
+        m = m[(m["date"] >= d - pd.Timedelta(days=1)) & (m["date"] <= d + pd.Timedelta(days=3))]
+    else:
+        m = m[m["date"] >= since - pd.Timedelta(days=1)]
+    if m.empty:
+        return None
+    r = m.sort_values("date").iloc[0]
+    return int(r["home_goals"]), int(r["away_goals"])
+
+
+def pending_resolutions(db):
+    """Apuestas 'Pendiente' cuyo resultado ya está en los datos históricos, con el estado que les corresponde."""
+    out = []
+    for bet in db[db["Estado"] == "Pendiente"].to_dict("records"):
+        legs = parse_legs(bet)
+        if not legs:
+            continue
+        since = pd.to_datetime(bet.get("Fecha"), errors="coerce")
+        since = since if pd.notna(since) else pd.Timestamp("1900-01-01")
+        txt, lost, unknown = [], False, False
+        for leg in legs:
+            res = find_result(leg, since)
+            if res is None:
+                unknown = True
+                txt.append(f"{leg['home']} ? {leg['away']}")
+                continue
+            hg, ag = res
+            ok = leg_won(leg["key"], hg, ag)
+            lost |= not ok
+            txt.append(f"{'✅' if ok else '❌'} {leg['home']} {hg}-{ag} {leg['away']}")
+        if not lost and unknown:
+            continue  # aún faltan partidos por jugarse
+        estado = "Perdida" if lost else "Ganada"
+        stake, odd = float(bet.get("Stake") or 0), float(bet.get("Cuota") or 1)
+        out.append({"ID": bet["ID"], "Fecha": bet["Fecha"], "Partido": bet["Partido"], "Pick": bet["Pick"], "Cuota": odd,
+                    "Stake": stake, "Resultado": " · ".join(txt), "Estado": estado,
+                    "Ganancia": stake * (odd - 1) if estado == "Ganada" else -stake})
+    return pd.DataFrame(out)
 
 
 # ======================================================
@@ -1083,7 +1167,7 @@ def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora):
     adj = blend_probs(p_ml, mk, P["w_model"])
     tn = b["model"]["team_n"]
     return {
-        "league": LEAGUES[code], "hora": hora, "partido": f"{home} vs {away}", "home": home, "away": away,
+        "code": code, "date": pd.Timestamp(mdate).strftime("%Y-%m-%d"), "league": LEAGUES[code], "hora": hora, "partido": f"{home} vs {away}", "home": home, "away": away,
         "odd_h": odds["best"][0], "odd_d": odds["best"][1], "odd_a": odds["best"][2],
         "book_h": odds["books"][0], "book_d": odds["books"][1], "book_a": odds["books"][2],
         "mk_h": mk[0], "mk_d": mk[1], "mk_a": mk[2], "dc_h": p_dc[0], "dc_d": p_dc[1], "dc_a": p_dc[2],
@@ -1122,6 +1206,17 @@ def scan_league(code, items, P, ml):
     return pd.DataFrame(rows)
 
 
+def _internal_cols(r, k, adj):
+    """Columnas ocultas (empiezan por '_') para poder guardar el pick o añadirlo al ticket."""
+    return {"_code": r.get("code"), "_home": r["home"], "_away": r["away"], "_date": r.get("date"),
+            "_k": "HDA"[k] if k is not None else None, "_prob": float(adj[k]) if k is not None else np.nan}
+
+
+def public_cols(df):
+    """Quita las columnas internas antes de mostrar o descargar."""
+    return df[[c for c in df.columns if not str(c).startswith("_")]]
+
+
 def decorate_scan(raw, P, bank):
     out = []
     for r in raw.to_dict("records"):
@@ -1144,6 +1239,7 @@ def decorate_scan(raw, P, bank):
             "ML": f"{r['ml_h']:.2f}|{r['ml_d']:.2f}|{r['ml_a']:.2f}",
             "Ajustada": f"{adj[0]:.2f}|{adj[1]:.2f}|{adj[2]:.2f}",
             "Ventaja pp": edge_pp, "Mejor EV": best_ev, "Pick": pick, "Cuota": odd, "Casa": book, "Kelly %": kp, "Stake $": stake, "Aviso": r["aviso"],
+            **_internal_cols(r, pk[0] if pk else None, adj),
         })
     return pd.DataFrame(out)
 
@@ -1166,6 +1262,7 @@ def safest_picks(raw, P, bank):
             "Prob. ajustada %": adj[k] * 100, "Prob. mercado %": mk[k] * 100, "Mejor cuota": odds[k],
             "Casa": r[f"book_{'hda'[k]}"], "Ventaja pp": edge * 100, "EV": adj[k] * odds[k] - 1.0,
             "¿Valor?": "✅" if value else "—", "Kelly %": kp, "Stake $": bank * kp / 100.0, "Aviso": r["aviso"],
+            **_internal_cols(r, k, adj),
         })
     return pd.DataFrame(out)
 
@@ -1177,10 +1274,82 @@ def render_scan_table(raw, P, bank, key):
         dec = dec[dec["Pick"] != "No Bet"]
     dec = dec.sort_values("Ventaja pp", ascending=False).reset_index(drop=True)
     st.dataframe(
-        dec.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
+        public_cols(dec).style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
         width="stretch", hide_index=True,
     )
     return dec
+
+
+def pick_label(k, home, away):
+    return {"H": f"Gana {home}", "D": "Empate", "A": f"Gana {away}"}[k]
+
+
+def new_bet_id(i=0):
+    return pd.Timestamp.now().strftime("%Y%m%d%H%M%S%f") + f"{i:03d}"
+
+
+def legs_json(items):
+    return json.dumps([{k: it.get(k) for k in ("code", "home", "away", "key", "date")} for it in items], ensure_ascii=False)
+
+
+def render_pick_saver(dec, key, odd_col="Cuota"):
+    """Tabla para marcar picks del escáner y añadirlos al ticket o guardarlos como apuestas simples."""
+    cand = dec[dec["_k"].notna()]
+    if cand.empty:
+        return
+    st.markdown("#### ➕ Guardar picks")
+    st.caption("Marca los picks (✔), ajusta el stake si quieres y añádelos al ticket (para una combinada) "
+               "o guárdalos directamente en 📜 Historial como apuestas simples.")
+    view = pd.DataFrame({
+        "✔": False, "Liga": cand["Liga"], "Hora (UTC)": cand["Hora (UTC)"], "Partido": cand["Partido"], "Pick": cand["Pick"],
+        "Cuota": cand[odd_col].astype(float), "Prob. %": cand["_prob"].astype(float) * 100, "Stake $": cand["Stake $"].astype(float).round(2),
+    }, index=cand.index)
+    nonce = ss.setdefault("saver_nonce", 0)
+    ed = st.data_editor(
+        view, key=f"saver_{key}_{nonce}", hide_index=True, width="stretch",
+        disabled=["Liga", "Hora (UTC)", "Partido", "Pick", "Cuota", "Prob. %"],
+        column_config={
+            "✔": st.column_config.CheckboxColumn("✔", width="small"),
+            "Cuota": st.column_config.NumberColumn(format="%.2f"),
+            "Prob. %": st.column_config.NumberColumn(format="%.1f"),
+            "Stake $": st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.2f"),
+        },
+    )
+    chosen = ed[ed["✔"]]
+    b1, b2 = st.columns(2)
+    if b1.button(f"➕ Añadir al ticket ({len(chosen)})", key=f"saver_add_{key}", disabled=chosen.empty):
+        added, dup = 0, 0
+        for i in chosen.index:
+            r = cand.loc[i]
+            mid = f"{r['_code']}|{r['_home']}|{r['_away']}"
+            if any(t["match_id"] == mid for t in ss.ticket):
+                dup += 1
+                continue
+            ss.ticket.append({"match_id": mid, "match": f"{r['_home']} vs {r['_away']}", "pick": pick_label(r["_k"], r["_home"], r["_away"]),
+                              "key": r["_k"], "odd": float(r[odd_col]), "prob": float(r["_prob"]), "league": r["Liga"],
+                              "code": r["_code"], "home": r["_home"], "away": r["_away"], "date": r["_date"]})
+            added += 1
+        ss.flash = f"➕ {added} selección(es) añadida(s) al ticket (pestaña 💰 Valor)." + (
+            f" {dup} omitida(s): ya había una selección de ese partido." if dup else "")
+        ss.saver_nonce = nonce + 1
+        st.rerun()
+    if b2.button(f"💾 Guardar como simples ({len(chosen)})", key=f"saver_save_{key}", disabled=chosen.empty):
+        if (chosen["Stake $"].fillna(0) <= 0).any():
+            st.warning("Hay picks marcados con stake 0: pon un stake mayor que 0 antes de guardarlos.")
+        else:
+            for n, i in enumerate(chosen.index):
+                r = cand.loc[i]
+                odd, prob = float(r[odd_col]), float(r["_prob"])
+                leg = {"code": r["_code"], "home": r["_home"], "away": r["_away"], "key": r["_k"], "date": r["_date"]}
+                save_bet({
+                    "ID": new_bet_id(n), "Fecha": pd.Timestamp.now().strftime("%Y-%m-%d"), "Tipo": "Simple", "Liga": r["Liga"],
+                    "Partido": f"{r['_home']} vs {r['_away']}", "Pick": pick_label(r["_k"], r["_home"], r["_away"]),
+                    "Cuota": round(odd, 2), "Stake": round(float(chosen.at[i, "Stake $"]), 2), "Prob": round(prob, 4),
+                    "EV": round(prob * odd - 1.0, 4), "Estado": "Pendiente", "Ganancia": 0.0, "Legs": legs_json([leg]),
+                })
+            ss.flash = f"💾 {len(chosen)} apuesta(s) guardada(s) en 📜 Historial."
+            ss.saver_nonce = nonce + 1
+            st.rerun()
 
 # ======================================================
 # 12. ESTADO, ESTILOS Y SIDEBAR
@@ -1292,6 +1461,12 @@ with st.sidebar:
 
 st.title(f"Análisis predictivo de resultados de fútbol: {LEAGUES[code]}")
 
+with st.spinner("Revisando resultados de tus apuestas pendientes..."):
+    pending_props = pending_resolutions(load_bets())
+if not pending_props.empty:
+    st.warning(f"⏰ Tienes {len(pending_props)} apuesta(s) pendiente(s) de partidos que ya se jugaron. "
+               "Revísalas y ciérralas en la pestaña 📜 Historial.")
+
 c1, c2 = st.columns(2)
 home = c1.selectbox("Local", teams, key="sel_home")
 away = c2.selectbox("Visitante", [t for t in teams if t != home], key="sel_away")
@@ -1401,7 +1576,8 @@ def render_value_tab(code, home, away, bank, P):
                            "sus probabilidades sobreestimaría el valor.")
             else:
                 ss.ticket.append({"match_id": mid, "match": f"{home} vs {away}", "pick": sel_pick, "key": key_,
-                                  "odd": float(odd_), "prob": float(prob_), "league": LEAGUES[code]})
+                                  "odd": float(odd_), "prob": float(prob_), "league": LEAGUES[code],
+                                  "code": code, "home": home, "away": away, "date": None})
                 ss.flash = "Selección añadida al ticket"
                 st.rerun()
 
@@ -1438,14 +1614,14 @@ def render_value_tab(code, home, away, bank, P):
             if st.button("💾 Guardar", key="save_ticket"):
                 leagues_used = " + ".join(dict.fromkeys(i["league"] for i in ss.ticket))
                 save_bet({
-                    "ID": pd.Timestamp.now().strftime("%Y%m%d%H%M%S%f"),
+                    "ID": new_bet_id(),
                     "Fecha": pd.Timestamp.now().strftime("%Y-%m-%d"),
                     "Tipo": "Simple" if len(ss.ticket) == 1 else "Parlay",
                     "Liga": leagues_used,
                     "Partido": ss.ticket[0]["match"] if len(ss.ticket) == 1 else f"Combinada ({len(ss.ticket)})",
                     "Pick": " + ".join(i["pick"] for i in ss.ticket),
                     "Cuota": round(tot_odd, 2), "Stake": float(stake_parlay), "Prob": round(tot_prob, 4),
-                    "EV": round(ev_t, 4), "Estado": "Pendiente", "Ganancia": 0.0,
+                    "EV": round(ev_t, 4), "Estado": "Pendiente", "Ganancia": 0.0, "Legs": legs_json(ss.ticket),
                 })
                 ss.ticket = []
                 ss.flash = "💾 Apuesta guardada en el historial"
@@ -1506,10 +1682,32 @@ with t2:
 with t3:
     st.markdown("### 📜 Historial de apuestas")
     db = load_bets()
+    if not pending_props.empty:
+        st.markdown("#### ⏰ Pendientes con resultado")
+        st.caption("Estos partidos ya se jugaron. El estado propuesto sale del marcador real (football-data.co.uk). "
+                   "Desmarca las que no quieras cerrar y pulsa «Aplicar».")
+        pview = pending_props.drop(columns=["ID"]).copy()
+        pview.insert(0, "✔", True)
+        ped = st.data_editor(
+            pview, key=f"pend_{ss.setdefault('saver_nonce', 0)}", hide_index=True, width="stretch",
+            disabled=[c for c in pview.columns if c != "✔"],
+            column_config={"✔": st.column_config.CheckboxColumn("✔", width="small"),
+                           "Cuota": st.column_config.NumberColumn(format="%.2f"),
+                           "Stake": st.column_config.NumberColumn(format="%.2f"),
+                           "Ganancia": st.column_config.NumberColumn(format="%+.2f")},
+        )
+        sel_ids = pending_props.loc[ped["✔"].to_numpy(bool), ["ID", "Estado"]]
+        if st.button(f"✅ Aplicar resultados ({len(sel_ids)})", key="apply_results", disabled=sel_ids.empty):
+            for bid, est in sel_ids.itertuples(index=False):
+                update_bet_status(bid, est)
+            ss.flash = f"✅ {len(sel_ids)} apuesta(s) cerrada(s) con su resultado real."
+            ss.saver_nonce += 1
+            st.rerun()
+        st.divider()
     if db.empty:
         st.warning("Aún no hay historial.")
     else:
-        st.dataframe(db, width="stretch", hide_index=True)
+        st.dataframe(db.drop(columns=["Legs"]), width="stretch", hide_index=True)
         st.divider()
         st.markdown("### 🛠️ Administrar apuestas")
         opts = {f"{r.ID} | {r.Fecha} | {r.Partido} | {r.Pick}": r.ID for r in db.itertuples()}
@@ -1615,8 +1813,9 @@ with t4:
             else:
                 st.success(f"✅ {len(res['raw'])} partidos analizados ({'ML + Dixon-Coles' if res['ml'] else 'Dixon-Coles'}).")
                 dec = render_scan_table(res["raw"], P, bank, key=f"scan_{code}")
-                st.download_button("📥 Descargar jornada (CSV)", data=dec.to_csv(index=False).encode("utf-8"),
+                st.download_button("📥 Descargar jornada (CSV)", data=public_cols(dec).to_csv(index=False).encode("utf-8"),
                                    file_name=f"jornada_{code}.csv", mime="text/csv", key=f"dl_scan_{code}")
+                render_pick_saver(dec[dec["Pick"] != "No Bet"].reset_index(drop=True), key=f"scan_{code}")
 
     with st.expander("🧩 Equipos sin emparejar"):
         if ss.unmatched:
@@ -1929,14 +2128,15 @@ with t8:
             n_picks = int((dec_l["Pick"] != "No Bet").sum())
             all_dec.append(dec_l)
             with st.expander(f"⚽ {LEAGUES[lc]} ({n_picks} picks de {len(dec_l)} partidos)", expanded=n_picks > 0):
-                st.dataframe(dec_l.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
+                st.dataframe(public_cols(dec_l).style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
                              hide_index=True, width="stretch")
         if all_dec:
             st.divider()
             st.markdown("### 📥 Descargar todo")
             df_master = pd.concat(all_dec, ignore_index=True).sort_values("Ventaja pp", ascending=False)
-            st.download_button("Descargar CSV combinado (todas las ligas)", data=df_master.to_csv(index=False).encode("utf-8"),
+            st.download_button("Descargar CSV combinado (todas las ligas)", data=public_cols(df_master).to_csv(index=False).encode("utf-8"),
                                file_name="super_jornada_ml.csv", mime="text/csv", key="dl_multi")
+            render_pick_saver(df_master[df_master["Pick"] != "No Bet"].reset_index(drop=True), key="multi")
 
         # --- APUESTAS MÁS SEGURAS (todas las ligas) ---
         raws = [r for r in multi["results"].values() if not r.empty]
@@ -1963,8 +2163,9 @@ with t8:
                 s1.metric("Picks", len(safe))
                 s2.metric("Con valor ✅", int((safe["¿Valor?"] == "✅").sum()))
                 s3.metric("Aciertos esperados", f"{safe['Prob. ajustada %'].sum() / 100:.1f} de {len(safe)}")
-                st.dataframe(safe.style.format({"Prob. ajustada %": "{:.1f}", "Prob. mercado %": "{:.1f}", "Mejor cuota": "{:.2f}",
+                st.dataframe(public_cols(safe).style.format({"Prob. ajustada %": "{:.1f}", "Prob. mercado %": "{:.1f}", "Mejor cuota": "{:.2f}",
                                                 "Ventaja pp": "{:+.1f}", "EV": "{:+.3f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}),
                              hide_index=True, width="stretch")
-                st.download_button("📥 Descargar apuestas seguras (CSV)", data=safe.to_csv(index=False).encode("utf-8"),
+                st.download_button("📥 Descargar apuestas seguras (CSV)", data=public_cols(safe).to_csv(index=False).encode("utf-8"),
                                    file_name="apuestas_seguras.csv", mime="text/csv", key="dl_safe")
+                render_pick_saver(safe, key="safe", odd_col="Mejor cuota")
