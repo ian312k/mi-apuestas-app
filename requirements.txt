@@ -1,10 +1,12 @@
-streamlit>=1.50
-pandas>=2.0
-numpy>=1.24
-scipy>=1.10
-scikit-learn>=1.3
-plotly>=5.18
-requests>=2.31
-jinja2>=3.1
+# Versiones exactas con las que se probó la app (Python 3.13).
+# Para actualizar: cambia la versión, ejecuta `pytest` y prueba la app antes de subirlo.
+streamlit==1.68.0
+pandas==3.0.5
+numpy==2.5.3
+scipy==1.18.1
+scikit-learn==1.9.1
+plotly==7.2.0
+requests==2.34.2
+jinja2==3.1.6
 # Opcional (si no está instalado, el modelo de árboles usa RandomForest):
-xgboost>=2.0
+xgboost==3.4.1
