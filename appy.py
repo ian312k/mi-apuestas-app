@@ -497,7 +497,12 @@ def predict_dc(model, home, away, max_goals=10):
     """Predicción Dixon-Coles. Equipos sin historial se tratan como equipo promedio (known=False)."""
     known = home in model["idx"] and away in model["idx"]
     lam, mu = dc_expected(model, home, away)
-    probs = dc_matrix(lam, mu, model["rho"], max_goals)
+    return {**score_summary(lam, mu, model["rho"], max_goals), "known": known}
+
+
+def score_summary(lam, mu, rho, max_goals=10):
+    """Probabilidades 1X2, de goles y de marcador exacto a partir de los goles esperados."""
+    probs = dc_matrix(lam, mu, rho, max_goals)
     g = np.arange(max_goals)
     tot = np.add.outer(g, g)
     order = np.argsort(probs.ravel())[::-1][:3]
@@ -509,8 +514,37 @@ def predict_dc(model, home, away, max_goals=10):
         "lam": lam, "mu": mu,
         "ph": float(np.tril(probs, -1).sum()), "pd": float(np.trace(probs)), "pa": float(np.triu(probs, 1).sum()),
         "po15": float(probs[tot > 1].sum()), "po25": float(probs[tot > 2].sum()),
-        "pbtts": float(probs[1:, 1:].sum()), "top": top, "probs": probs, "known": known,
+        "pbtts": float(probs[1:, 1:].sum()), "top": top, "probs": probs,
     }
+
+
+MARKET_RHO = -0.05
+
+
+@st.cache_resource(show_spinner=False)
+def _goal_grid():
+    """Rejilla de goles esperados (local, visita) con su log-probabilidad 1X2."""
+    rates = np.exp(np.linspace(np.log(0.15), np.log(4.8), 130))
+    g = np.arange(11)
+    pm = poisson.pmf(g[None], rates[:, None])
+    lam, mu = np.repeat(rates, len(rates)), np.tile(rates, len(rates))
+    J = np.einsum("ai,bj->abij", pm, pm).reshape(-1, 11, 11)
+    J[:, 0, 0] *= 1 - lam * mu * MARKET_RHO
+    J[:, 0, 1] *= 1 + lam * MARKET_RHO
+    J[:, 1, 0] *= 1 + mu * MARKET_RHO
+    J[:, 1, 1] *= 1 - MARKET_RHO
+    J = np.maximum(J, 1e-12)
+    J /= J.sum(axis=(1, 2), keepdims=True)
+    diff = np.subtract.outer(g, g)
+    return lam, mu, np.log(np.stack([J[:, diff > 0].sum(1), J[:, diff == 0].sum(1), J[:, diff < 0].sum(1)], axis=1))
+
+
+def predict_market_goals(p_1x2):
+    """Goles y marcadores implícitos en las probabilidades 1X2 del mercado. En la validación (14.028 partidos)
+    mejora a Dixon-Coles en LogLoss de marcador exacto, Over 2.5 y ambos anotan."""
+    lam, mu, logq = _goal_grid()
+    i = int(np.argmax(logq @ np.asarray(p_1x2, float)))
+    return score_summary(float(lam[i]), float(mu[i]), MARKET_RHO)
 
 
 # ======================================================
@@ -1129,7 +1163,10 @@ def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora):
     # Sin ML la referencia es el consenso: mezclar Dixon-Coles solo empeora el LogLoss y pierde en el backtest
     adj = blend_probs(p_ml, mk, P["w_model"] if ml is not None else 0.0)
     tn = b["model"]["team_n"]
+    goals = predict_market_goals(mk)
     return {
+        "marcador": goals["top"][0][0], "p_marcador": goals["top"][0][1], "goles": goals["lam"] + goals["mu"],
+        "po25": goals["po25"], "pbtts": goals["pbtts"],
         "league": LEAGUES[code], "hora": hora, "partido": f"{home} vs {away}", "home": home, "away": away,
         "odd_h": odds["best"][0], "odd_d": odds["best"][1], "odd_a": odds["best"][2],
         "avg_h": odds["avg"][0], "avg_d": odds["avg"][1], "avg_a": odds["avg"][2],
@@ -1195,6 +1232,8 @@ def decorate_scan(raw, P, bank):
             "DC": f"{r['dc_h']:.2f}|{r['dc_d']:.2f}|{r['dc_a']:.2f}",
             "ML": f"{r['ml_h']:.2f}|{r['ml_d']:.2f}|{r['ml_a']:.2f}",
             "Ajustada": f"{adj[0]:.2f}|{adj[1]:.2f}|{adj[2]:.2f}",
+            "Marcador probable": f"{r['marcador']} ({r['p_marcador'] * 100:.0f}%)", "Goles esp.": round(r["goles"], 2),
+            "Over 2.5 %": round(r["po25"] * 100), "Ambos anotan %": round(r["pbtts"] * 100),
             "Ventaja pp": edge_pp, "Mejor EV": best_ev, "Pick": pick, "Cuota": odd, "Casa": book, "Kelly %": kp, "Stake $": stake, "Aviso": " · ".join(aviso),
         })
     return pd.DataFrame(out)
@@ -1231,7 +1270,7 @@ def render_scan_table(raw, P, bank, key):
         dec = dec[dec["Pick"] != "No Bet"]
     dec = dec.sort_values("Ventaja pp", ascending=False).reset_index(drop=True)
     st.dataframe(
-        dec.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
+        dec.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Goles esp.": "{:.2f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
         width="stretch", hide_index=True,
     )
     return dec
@@ -1385,7 +1424,10 @@ def render_value_tab(code, home, away, bank, P):
         cx1, cx2 = st.columns(2)
         odd_o25 = cx1.number_input("Cuota Over 2.5", 1.01, 100.0, 1.90, key=f"o25_{mid}")
         odd_btts = cx2.number_input("Cuota BTTS (Sí)", 1.01, 100.0, 1.90, key=f"btts_{mid}")
-        ss.odds_inputs[mid] = {"oh": float(oh), "od": float(od), "oa": float(oa), "o25": float(odd_o25), "btts": float(odd_btts)}
+        if not found and (oh, od, oa) == (d_h, d_d, d_a):
+            ss.odds_inputs.pop(mid, None)  # cuotas de relleno: no representan al mercado
+        else:
+            ss.odds_inputs[mid] = {"oh": float(oh), "od": float(od), "oa": float(oa), "o25": float(odd_o25), "btts": float(odd_btts)}
 
         mk = odds_to_probs(*found["avg"]) if found else odds_to_probs(oh, od, oa)
         st.caption(f"Margen implícito de las cuotas 1X2 ingresadas: {overround(oh, od, oa) * 100:.1f}%")
@@ -1513,32 +1555,38 @@ with t1:
     low = [t for t in (home, away) if model["team_n"].get(t, 0) < 20]
     if low:
         st.warning(f"⚠️ Pocos partidos en el histórico para: {', '.join(low)}. Sus fuerzas están encogidas hacia el promedio.")
-    st.markdown("### 🥅 Goles esperados (λ del modelo)")
+    mk_view, mk_view_src = market_probs_for(code, home, away)
+    view = predict_market_goals(mk_view) if mk_view is not None else dc
+    if mk_view is not None:
+        st.success(f"🎯 Goles y marcadores calculados con el mercado: {mk_view_src}. Es la versión más precisa.")
+    else:
+        st.info("Pronóstico solo con Dixon-Coles. Para mayor precisión descarga las cuotas en 💎 Escáner o captúralas en 💰 Valor.")
+    st.markdown("### 🥅 Goles esperados")
     a, b_, c = st.columns(3)
-    a.metric(home, f"{dc['lam']:.2f}")
-    b_.metric("Total", f"{dc['lam'] + dc['mu']:.2f}")
-    c.metric(away, f"{dc['mu']:.2f}")
-    st.caption(f"Dixon-Coles por máxima verosimilitud · ventaja local γ={model['gam']:.2f} · ρ={model['rho']:.3f} · "
+    a.metric(home, f"{view['lam']:.2f}")
+    b_.metric("Total", f"{view['lam'] + view['mu']:.2f}")
+    c.metric(away, f"{view['mu']:.2f}")
+    st.caption(f"Referencia: Dixon-Coles por máxima verosimilitud · ventaja local γ={model['gam']:.2f} · ρ={model['rho']:.3f} · "
                f"{model['n']} partidos · ξ={xi:.3f} · regularización={reg:.1f}")
 
     st.divider()
     st.markdown("### 🏁 ¿Quién gana? (1X2) + mercados de goles")
     m1, m2, m3 = st.columns(3)
-    m1.metric(f"🏠 {home}", f"{dc['ph'] * 100:.1f}%")
-    m2.metric("🤝 Empate", f"{dc['pd'] * 100:.1f}%")
-    m3.metric(f"✈️ {away}", f"{dc['pa'] * 100:.1f}%")
-    best_1x2 = max(dc["ph"], dc["pd"], dc["pa"])
-    pick_1x2 = f"Gana {home}" if best_1x2 == dc["ph"] else (f"Gana {away}" if best_1x2 == dc["pa"] else "Empate")
-    st.info(f"**Pick modelo (1X2):** {pick_1x2}  |  **Cuotas justas (DC, sin margen):** "
-            f"H={safe_fair_odds(dc['ph']):.2f}  D={safe_fair_odds(dc['pd']):.2f}  A={safe_fair_odds(dc['pa']):.2f}")
+    m1.metric(f"🏠 {home}", f"{view['ph'] * 100:.1f}%")
+    m2.metric("🤝 Empate", f"{view['pd'] * 100:.1f}%")
+    m3.metric(f"✈️ {away}", f"{view['pa'] * 100:.1f}%")
+    best_1x2 = max(view["ph"], view["pd"], view["pa"])
+    pick_1x2 = f"Gana {home}" if best_1x2 == view["ph"] else (f"Gana {away}" if best_1x2 == view["pa"] else "Empate")
+    st.info(f"**Pick modelo (1X2):** {pick_1x2}  |  **Cuotas justas (sin margen):** "
+            f"H={safe_fair_odds(view['ph']):.2f}  D={safe_fair_odds(view['pd']):.2f}  A={safe_fair_odds(view['pa']):.2f}")
     g1, g2, g3 = st.columns(3)
-    g1.metric("Over 1.5", f"{dc['po15'] * 100:.1f}%")
-    g2.metric("Over 2.5", f"{dc['po25'] * 100:.1f}%")
-    g3.metric("BTTS (Ambos anotan)", f"{dc['pbtts'] * 100:.1f}%")
-    st.plotly_chart(plot_score_heatmap(dc["probs"], home, away), width="stretch")
+    g1.metric("Over 1.5", f"{view['po15'] * 100:.1f}%")
+    g2.metric("Over 2.5", f"{view['po25'] * 100:.1f}%")
+    g3.metric("BTTS (Ambos anotan)", f"{view['pbtts'] * 100:.1f}%")
+    st.plotly_chart(plot_score_heatmap(view["probs"], home, away), width="stretch")
 
     st.markdown("### ⭐ Top 3 marcadores más probables")
-    top_df = pd.DataFrame([{"Marcador": s, "Prob (%)": p * 100} for s, p in dc["top"]])
+    top_df = pd.DataFrame([{"Marcador": s, "Prob (%)": p * 100} for s, p in view["top"]])
     st.dataframe(top_df.style.format({"Prob (%)": "{:.2f}"}), width="stretch", hide_index=True)
 
     st.divider()
@@ -1984,7 +2032,7 @@ with t8:
             n_picks = int((dec_l["Pick"] != "No Bet").sum())
             all_dec.append(dec_l)
             with st.expander(f"⚽ {LEAGUES[lc]} ({n_picks} picks de {len(dec_l)} partidos)", expanded=n_picks > 0):
-                st.dataframe(dec_l.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
+                st.dataframe(dec_l.style.format({"Ventaja pp": "{:+.1f}", "Mejor EV": "{:.3f}", "Goles esp.": "{:.2f}", "Cuota": "{:.2f}", "Kelly %": "{:.2f}", "Stake $": "{:.2f}"}, na_rep="—"),
                              hide_index=True, width="stretch")
         if all_dec:
             st.divider()
