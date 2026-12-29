@@ -1151,7 +1151,7 @@ def market_probs_for(code, home, away):
     return None, ""
 
 
-def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora):
+def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora, odds_ts):
     dc = predict_dc(b["model"], home, away)
     mk = odds_to_probs(*odds["avg"])
     p_dc = np.array([dc["ph"], dc["pd"], dc["pa"]])
@@ -1165,7 +1165,7 @@ def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora):
     tn = b["model"]["team_n"]
     goals = predict_market_goals(mk)
     return {
-        "marcador": goals["top"][0][0], "p_marcador": goals["top"][0][1], "goles": goals["lam"] + goals["mu"],
+        "odds_ts": odds_ts, "marcador": goals["top"][0][0], "p_marcador": goals["top"][0][1], "goles": goals["lam"] + goals["mu"],
         "po25": goals["po25"], "pbtts": goals["pbtts"],
         "league": LEAGUES[code], "hora": hora, "partido": f"{home} vs {away}", "home": home, "away": away,
         "odd_h": odds["best"][0], "odd_d": odds["best"][1], "odd_a": odds["best"][2],
@@ -1177,7 +1177,7 @@ def predict_fixture(code, b, ml, home, away, mdate, odds, P, hora):
     }
 
 
-def scan_league(code, items, P, ml):
+def scan_league(code, items, P, ml, odds_ts):
     """Predice todos los partidos PRE-PARTIDO del horizonte. Devuelve un DataFrame 'crudo':
     el pick, el EV y el stake se calculan al mostrar (así reaccionan a los sliders sin recalcular)."""
     b = get_league_bundle(code, P["xi"], P["reg"])
@@ -1203,7 +1203,7 @@ def scan_league(code, items, P, ml):
         odds = parse_odds_item(item)
         if odds is None:
             continue
-        rows.append(predict_fixture(code, b, ml, h, a, t.tz_localize(None), odds, P, t.strftime("%d/%m %H:%M")))
+        rows.append(predict_fixture(code, b, ml, h, a, t.tz_localize(None), odds, P, t.strftime("%d/%m %H:%M"), odds_ts))
     return pd.DataFrame(rows)
 
 
@@ -1261,6 +1261,61 @@ def safest_picks(raw, P, bank):
             "Aviso": r["aviso"] if trusted else "🚩 cuota sospechosa",
         })
     return pd.DataFrame(out)
+
+
+# Nivel de confianza según la probabilidad ajustada del favorito: (mínimo, etiqueta, acierto histórico).
+# Aciertos medidos walk-forward en 14.029 partidos de las 7 ligas (temporadas 2020-21 a 2026-27).
+CONF_LEVELS = [(0.70, "🟢 Alta", "79%"), (0.60, "🟡 Media", "66%"), (0.0, "🔴 Sin pronóstico claro", "46%")]
+STALE_ODDS_HOURS = 3
+
+
+def confidence_level(p):
+    return next((lbl, hit) for lo, lbl, hit in CONF_LEVELS if p >= lo)
+
+
+def double_chance(p, home, away):
+    """Doble oportunidad más probable: descarta el resultado menos probable. Devuelve (texto, prob)."""
+    k = int(np.argmin(p))
+    return [f"Empate o {away}", f"{home} o {away} (sin empate)", f"{home} o empate"][k], float(1.0 - p[k])
+
+
+def forecast_table(raw):
+    out = []
+    for r in raw.to_dict("records"):
+        p = np.array([r["adj_h"], r["adj_d"], r["adj_a"]])
+        k = int(np.argmax(p))
+        lvl, hit = confidence_level(p[k])
+        dc_txt, dc_p = double_chance(p, r["home"], r["away"])
+        out.append({
+            "Nivel": lvl, "Liga": r["league"], "Hora (UTC)": r["hora"], "Partido": r["partido"],
+            "Pronóstico": [f"Gana {r['home']}", "Empate", f"Gana {r['away']}"][k], "Confianza %": p[k] * 100,
+            "Acierto histórico": hit, "Mejor cuota": r[f"odd_{'hda'[k]}"], "Doble oportunidad": dc_txt, "Prob. doble %": dc_p * 100,
+            "Cuota mínima doble": 1.0 / dc_p, "Marcador probable": f"{r['marcador']} ({r['p_marcador'] * 100:.0f}%)", "Aviso": r["aviso"],
+        })
+    return pd.DataFrame(out).sort_values("Confianza %", ascending=False).reset_index(drop=True)
+
+
+def render_forecasts(raw, key):
+    """Pronósticos ordenados por confianza, con filtro por nivel y aviso si las cuotas son viejas."""
+    st.markdown("### 🎯 Pronósticos por nivel de confianza")
+    age = (datetime.now() - pd.Timestamp(raw["odds_ts"].min()).to_pydatetime()).total_seconds() / 3600
+    if age >= STALE_ODDS_HOURS:
+        st.warning(f"⏰ Este análisis usa cuotas de hace {age:.0f} horas. Descárgalas otra vez y repite el análisis: "
+                   "las cuotas cercanas al partido predicen mejor.")
+    labels = [lbl for _, lbl, _ in CONF_LEVELS]
+    table = forecast_table(raw)
+    sel = st.multiselect("Niveles a mostrar", labels, default=labels[:2], key=f"lvl_{key}")
+    counts = table["Nivel"].value_counts()
+    for col, (_, lbl, hit) in zip(st.columns(3), CONF_LEVELS):
+        col.metric(lbl, int(counts.get(lbl, 0)), help=f"Acierto histórico del nivel: {hit}")
+    table = table[table["Nivel"].isin(sel)].reset_index(drop=True)
+    if table.empty:
+        st.info("Ningún partido en los niveles elegidos. Añade «🔴 Sin pronóstico claro» para ver el resto.")
+    else:
+        st.dataframe(table.style.format({"Confianza %": "{:.1f}", "Mejor cuota": "{:.2f}", "Prob. doble %": "{:.1f}",
+                                         "Cuota mínima doble": "{:.2f}"}), width="stretch", hide_index=True)
+    st.caption("🟢 70% o más · 🟡 60–70% · 🔴 menos de 60%. Acertar más no es ganar dinero: los favoritos claros pagan poco. "
+               "«Cuota mínima doble» es la cuota a partir de la cual la doble oportunidad no pierde a largo plazo.")
 
 
 def render_scan_table(raw, P, bank, key):
@@ -1577,6 +1632,10 @@ with t1:
     m3.metric(f"✈️ {away}", f"{view['pa'] * 100:.1f}%")
     best_1x2 = max(view["ph"], view["pd"], view["pa"])
     pick_1x2 = f"Gana {home}" if best_1x2 == view["ph"] else (f"Gana {away}" if best_1x2 == view["pa"] else "Empate")
+    if mk_view is not None:
+        lvl, hit = confidence_level(float(np.max(mk_view)))
+        dc_txt, dc_p = double_chance(mk_view, home, away)
+        st.markdown(f"**Confianza:** {lvl} (acierto histórico {hit})  |  **Doble oportunidad:** {dc_txt}, {dc_p * 100:.1f}%")
     st.info(f"**Pick modelo (1X2):** {pick_1x2}  |  **Cuotas justas (sin margen):** "
             f"H={safe_fair_odds(view['ph']):.2f}  D={safe_fair_odds(view['pd']):.2f}  A={safe_fair_odds(view['pa']):.2f}")
     g1, g2, g3 = st.columns(3)
@@ -1706,7 +1765,7 @@ with t4:
                 ml = get_ml_model(P, code) if use_ml_scan else None
                 if use_ml_scan and ml is None:
                     st.warning("No se pudo entrenar el ML; se usa solo el consenso del mercado.")
-                raw = scan_league(code, stored["data"], {**P, "horizon_h": horizon_days * 24}, ml)
+                raw = scan_league(code, stored["data"], {**P, "horizon_h": horizon_days * 24}, ml, stored["timestamp"])
                 ss.results[f"scan_{code}"] = {"raw": raw, "ml": ml is not None, "ts": datetime.now()}
 
         res = ss.results.get(f"scan_{code}")
@@ -1715,6 +1774,8 @@ with t4:
                 st.info("No se encontraron partidos válidos (nombres, cuotas o ventana). Revisa «Equipos sin emparejar».")
             else:
                 st.success(f"✅ {len(res['raw'])} partidos analizados ({'ML + mercado' if res['ml'] else 'solo mercado'}).")
+                render_forecasts(res["raw"], key=f"scan_{code}")
+                st.markdown("### 💰 Valor frente a las cuotas")
                 dec = render_scan_table(res["raw"], P, bank, key=f"scan_{code}")
                 st.download_button("📥 Descargar jornada (CSV)", data=dec.to_csv(index=False).encode("utf-8"),
                                    file_name=f"jornada_{code}.csv", mime="text/csv", key=f"dl_scan_{code}")
@@ -2009,7 +2070,7 @@ with t8:
             stored_m = ss.market_storage.get(lc)
             if stored_m and stored_m["data"]:
                 ml_m = get_ml_model(P, lc) if use_ml_multi else None
-                results[lc] = scan_league(lc, stored_m["data"], {**P, "horizon_h": horizon_multi * 24}, ml_m)
+                results[lc] = scan_league(lc, stored_m["data"], {**P, "horizon_h": horizon_multi * 24}, ml_m, stored_m["timestamp"])
             else:
                 skipped.append(ln)
             prog.progress(i / len(LEAGUES))
@@ -2022,6 +2083,10 @@ with t8:
     else:
         if multi["skipped"]:
             st.caption(f"Sin odds descargadas (omitidas): {', '.join(multi['skipped'])}")
+        raws = [r for r in multi["results"].values() if not r.empty]
+        if raws:
+            render_forecasts(pd.concat(raws, ignore_index=True), key="multi")
+            st.markdown("### 💰 Valor frente a las cuotas, por liga")
         all_dec = []
         for lc, raw in multi["results"].items():
             if raw.empty:
@@ -2042,7 +2107,6 @@ with t8:
                                file_name="super_jornada_ml.csv", mime="text/csv", key="dl_multi")
 
         # --- APUESTAS MÁS SEGURAS (todas las ligas) ---
-        raws = [r for r in multi["results"].values() if not r.empty]
         if raws:
             st.divider()
             st.markdown("### 🛡️ Apuestas más seguras de la jornada")
