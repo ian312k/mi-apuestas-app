@@ -1250,14 +1250,14 @@ init_db()
 
 st.markdown("""
 <style>
-    div[data-testid="stMetric"] { background-color: #262730; border: 1px solid #464b5c; padding: 15px; border-radius: 10px; }
-    .ticket-box { background-color: #1e1e1e; border: 1px solid #ffd700; padding: 15px; border-radius: 10px; margin-bottom: 10px; }
+    div[data-testid="stMetric"] { background-color: rgba(128,128,128,0.12); border: 1px solid rgba(128,128,128,0.35); padding: 15px; border-radius: 10px; }
+    .ticket-box { background-color: rgba(128,128,128,0.12); border: 1px solid #d4a900; padding: 15px; border-radius: 10px; margin-bottom: 10px; }
     h1, h2, h3 { text-align: center; }
 </style>
 """, unsafe_allow_html=True)
 
 if ss.get("flash"):
-    st.success(ss.pop("flash"))
+    st.toast(ss.pop("flash"), icon="✅")  # toast: un st.success aquí desplaza las pestañas y las reinicia
 
 TREE_LABEL = "XGBoost + calibración" if HAS_XGB else "RandomForest + calibración (XGBoost no instalado)"
 
@@ -1640,7 +1640,7 @@ with t4:
                 ss.market_storage[code] = {"timestamp": resp["ts"], "data": resp["data"]}
                 if resp["remaining"] is not None:
                     ss.api_usage = {"used": resp["used"], "remaining": resp["remaining"]}
-                ss.flash = "✅ Odds descargadas"
+                ss.flash = "Odds descargadas"
                 st.rerun()
             except Exception as e:
                 st.error(f"Error API: {_scrub(e, api_key)}")
@@ -1767,7 +1767,7 @@ with t5:
                        f"(inicio {sim['bank0']:.0f}): {sim['kelly_curve'][-1]:.1f}")
             bp = sim["by_pick"]
             st.markdown("**Por tipo de apuesta** — ¿se concentra en un resultado? Compara aciertos esperados vs reales.")
-            st.dataframe(bp.style.format({"Esperados": "{:.1f}", "Reales": "{:.0f}", "Profit": "{:+.2f}", "% apuestas": "{:.0f}", "Yield %": "{:+.1f}"}),
+            st.dataframe(bp.style.format({"Apuestas": "{:.0f}", "Esperados": "{:.1f}", "Reales": "{:.0f}", "Profit": "{:+.2f}", "% apuestas": "{:.0f}", "Yield %": "{:+.1f}"}),
                          hide_index=True, width="stretch")
             top = bp.loc[bp["% apuestas"].idxmax()]
             if top["% apuestas"] > 55 and sim["n_bets"] >= 15:
@@ -1951,7 +1951,7 @@ with t8:
         for e in errs:
             st.error(f"Error API · {e}")
         if not errs:
-            ss.flash = "✅ Odds de las 7 ligas descargadas. Ahora ejecuta el análisis masivo."
+            ss.flash = "Odds de las 7 ligas descargadas. Ahora ejecuta el análisis masivo."
             st.rerun()
     if st.button("🚀 Ejecutar análisis masivo (7 ligas)", key="run_multi"):
         results, skipped = {}, []
